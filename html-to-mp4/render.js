@@ -137,6 +137,16 @@ function buildAudio(entriesRaw, root, o, durationOut, rangeStart) {
   const live = entries.filter(Boolean);
   if (!live.length) return null;
   const inputs = [], filters = [];
+  if (live.every((a) => a.concat)) {
+    live.forEach((a, k) => {
+      const from = a.from || 0, vol = a.volume != null ? a.volume : 1;
+      inputs.push('-i', a.file);
+      filters.push(`[${k + 1}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=start=${from.toFixed(3)},asetpts=PTS-STARTPTS,volume=${vol}[a${k}]`);
+    });
+    const trim = rangeStart > 0 ? `,atrim=start=${rangeStart.toFixed(3)},asetpts=PTS-STARTPTS` : '';
+    filters.push(`${live.map((_, k) => `[a${k}]`).join('')}concat=n=${live.length}:v=0:a=1${trim},alimiter=limit=0.97[aout]`);
+    return { inputs, filter: filters.join(';\n'), count: live.length };
+  }
   live.forEach((a, k) => {
     let fadeIn = a.fadeIn || 0;
     if (a.fadeFromEntry != null) { const t = entries[a.fadeFromEntry]; if (t) fadeIn = probeDuration(o.ffmpeg, t.file); }
@@ -160,6 +170,26 @@ function buildAudio(entriesRaw, root, o, durationOut, rangeStart) {
     : `[a0]alimiter=limit=0.97[aout]`;
   filters.push(mix);
   return { inputs, filter: filters.join(';\n'), count: live.length };
+}
+/* Các bài đánh dấu sequence:true được xếp nối tiếp (hết bài này tới bài kia), không phát chồng. */
+function layoutSequence(list, root, ff) {
+  if (!list.length || !list.some((a) => a && a.sequence)) return null;
+  const seq = [], rest = [];
+  list.forEach((a) => (a && a.sequence ? seq : rest).push(a));
+  let cursor = 0;
+  const laid = [];
+  seq.forEach((a) => {
+    if (!a.src || /^https?:\/\//.test(a.src)) { console.warn('! Bỏ qua nhạc URL:', a.src); return; }
+    const file = path.resolve(root, a.src.split('?')[0].replace(/^\//, ''));
+    if (!fs.existsSync(file)) { console.warn('! Không thấy file nhạc, bỏ qua:', a.src); return; }
+    const play = probeDuration(ff, file) - (a.from || 0);
+    if (!(play > 0.05)) { console.warn('! Không đọc được thời lượng, bỏ qua:', a.src); return; }
+    laid.push({ ...a, start: cursor, sequence: false, concat: true });
+    cursor += play;
+  });
+  if (!laid.length) return null;
+  console.log(`→ Playlist: ${laid.length} bài nối tiếp, tổng ${fmtT(cursor)} — hình lặp lại đến khi hết nhạc`);
+  return { list: laid.concat(rest), end: cursor };
 }
 
 /* ---------- chính ---------- */
@@ -201,12 +231,8 @@ function buildAudio(entriesRaw, root, o, durationOut, rangeStart) {
 
   let duration = o.duration != null ? o.duration : (info && info.duration);
   if (!duration) die('Không biết thời lượng. Dùng --duration <giây> hoặc để trang khai báo window.__renderInfo().duration');
-  duration += o.tail;
-  let t0 = 0, t1 = duration;
-  if (o.range) { t0 = Math.max(0, o.range[0]); t1 = Math.min(duration, o.range[1]); if (t1 <= t0) die('--range không hợp lệ'); }
-  const f0 = Math.round(t0 * o.fps), f1 = Math.round(t1 * o.fps), nFrames = f1 - f0;
 
-  // âm thanh
+  // âm thanh — xếp playlist trước khi cộng đuôi, để video dài bằng cả danh sách nhạc
   let rawAudio = [];
   if (!o.noAudio && info && info.audio) rawAudio = info.audio.slice();
   o.audio.forEach((s) => {
@@ -216,6 +242,16 @@ function buildAudio(entriesRaw, root, o, durationOut, rangeStart) {
     m[3].split(',').filter(Boolean).forEach((kv) => { const [k, v] = kv.split('='); if (k === 'vol') e.volume = +v; else if (k === 'from') e.from = +v; else if (k === 'fade') e.fadeIn = +v; });
     rawAudio.push(e);
   });
+  const seq = layoutSequence(rawAudio, root, o.ffmpeg);
+  if (seq) {
+    rawAudio = seq.list;
+    if (o.duration == null) duration = Math.max(duration, seq.end);
+  }
+  const contentEnd = duration;
+  duration += o.tail;
+  let t0 = 0, t1 = duration;
+  if (o.range) { t0 = Math.max(0, o.range[0]); t1 = Math.min(duration, o.range[1]); if (t1 <= t0) die('--range không hợp lệ'); }
+  const f0 = Math.round(t0 * o.fps), f1 = Math.round(t1 * o.fps), nFrames = f1 - f0;
   const aud = buildAudio(rawAudio, root, o, t1 - t0, t0);
 
   console.log(`→ Chế độ: ${mode} · ${o.width}x${o.height}@${o.fps}fps · ${nFrames} khung (${fmtT(t0)} → ${fmtT(t1)}) · ${workers} tab · âm thanh: ${aud ? aud.count + ' nguồn' : 'không'}`);
@@ -240,6 +276,7 @@ function buildAudio(entriesRaw, root, o, durationOut, rangeStart) {
   // chụp khung
   const pages = [first];
   for (let i = 1; i < workers; i++) pages.push(await openPage());
+  for (const p of pages) await p.evaluate((d) => { window.__musicEnd = d; }, contentEnd);
   const shotOpts = o.png ? { type: 'png' } : { type: 'jpeg', quality: 95 };
   const setTime = {
     seek: (p, t) => p.evaluate((t) => { window.__seek(t); return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); }, t),
